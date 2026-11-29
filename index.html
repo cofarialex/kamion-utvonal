@@ -68,8 +68,10 @@ li.bad{color:var(--bad);font-weight:600} li.ok{color:var(--ok)}
     <legend>Adatforrás</legend>
     <div class="modes">
       <label><input type="radio" name="mode" value="demo" checked> Demó</label>
+      <label><input type="radio" name="mode" value="free"> Autó (ingyenes)</label>
       <label><input type="radio" name="mode" value="here"> HERE API</label>
     </div>
+    <p class="hint" id="freeHint" hidden>Ingyenes, kulcs nélkül (OpenStreetMap: Nominatim + OSRM). Csak <b>személyautó</b>: valódi utak és menetidő, de útdíjat és kamion-korlátozást nem ismer. A kamion adatait itt figyelmen kívül hagyja.</p>
     <div id="keyBox" hidden>
       <label for="apikey">HERE API kulcs</label>
       <input id="apikey" type="password" autocomplete="off" placeholder="ide másold a kulcsot">
@@ -257,6 +259,40 @@ async function hereRoutes(from, to, truck, dep, key) {
 }
 
 /* =====================================================================
+   3b) INGYENES MÓD – OpenStreetMap (Nominatim + OSRM), csak autó
+   Nem kell kulcs, de ezek bemutató szerverek: ne küldj sok kérést egymás után.
+   ===================================================================== */
+async function getJson(url, what) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${what} hiba (${res.status})`);
+  return res.json();
+}
+
+async function osmGeocode(q) {
+  const d = await getJson(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`, 'Címkeresés');
+  if (!d.length) throw new Error(`Nem található hely: ${q}`);
+  return { lat: +d[0].lat, lng: +d[0].lon };   // a Nominatim szövegként adja a számokat → + jellel számmá alakítjuk
+}
+
+async function freeRoutes(from, to) {
+  const o = await osmGeocode(from);
+  const d = await osmGeocode(to);              // egymás után, mert a Nominatim max. 1 kérést kér másodpercenként
+  // FIGYELEM: az OSRM sorrendje hosszúság,szélesség (lng,lat) – fordítva, mint máshol!
+  const url = `https://router.project-osrm.org/route/v1/driving/${o.lng},${o.lat};${d.lng},${d.lat}` +
+              `?overview=simplified&geometries=geojson&alternatives=3&steps=true`;
+  const data = await getJson(url, 'Útvonaltervezés');
+  if (data.code !== 'Ok' || !data.routes?.length) throw new Error('Az OSRM nem talált útvonalat.');
+  return data.routes.map((r, i) => ({
+    name: r.legs.map(l => l.summary).filter(Boolean).join(', ') || `Útvonal ${i + 1}`, // fő utak nevei
+    km: r.distance / 1000,
+    sec: r.duration,
+    pts: r.geometry.coordinates.map(([lng, lat]) => [lat, lng]),                       // visszafordítjuk [lat,lng]-re
+    tolls: [], tollNote: 'Ez a mód nem számol útdíjat (matrica, HU-GO stb.)',
+    restr: [{ ok: null, text: 'Ez a mód nem ismeri a korlátozásokat' }]
+  }));
+}
+
+/* =====================================================================
    4) KÖLTSÉGSZÁMÍTÁS + RANGSOR
    ===================================================================== */
 function addCosts(routes, c) {
@@ -266,7 +302,7 @@ function addCosts(routes, c) {
     r.tollCost = r.tolls.filter(t => !t.cur || t.cur === 'RON').reduce((s, t) => s + t.value, 0);
     r.wageCost = r.sec / 3600 * c.wage;
     r.total = r.fuelCost + r.tollCost + r.wageCost;
-    r.passable = r.restr.every(x => x.ok);
+    r.passable = r.restr.every(x => x.ok !== false); // ok: null = csak információ, nem tiltás
   });
   // Rendezés: előbb a járható útvonalak, azon belül a legolcsóbb elöl
   return routes.sort((a, b) => (b.passable - a.passable) || (a.total - b.total));
@@ -339,9 +375,10 @@ function render(routes) {
         ${r.wageCost ? `<div><small>Sofőr</small><b>${fmt(r.wageCost)} lej</b></div>` : ''}
       </div>
       <small>Útdíjak:</small>
-      <ul>${r.tolls.length ? r.tolls.map(t => `<li>${esc(t.name)}: ${fmt(t.value)} ${esc(t.cur || 'lej')}</li>`).join('') : '<li>nincs</li>'}</ul>
+      <ul>${r.tollNote ? `<li>${esc(r.tollNote)}</li>` : r.tolls.length ? r.tolls.map(t => `<li>${esc(t.name)}: ${fmt(t.value)} ${esc(t.cur || 'lej')}</li>`).join('') : '<li>nincs</li>'}</ul>
       <small>Korlátozások:</small>
-      <ul>${r.restr.map(x => `<li class="${x.ok ? 'ok' : 'bad'}">${x.ok ? 'Rendben' : 'TILOS'} – ${esc(x.text)}</li>`).join('')}</ul>
+      <ul>${r.restr.map(x => x.ok === null ? `<li>${esc(x.text)}</li>`
+        : `<li class="${x.ok ? 'ok' : 'bad'}">${x.ok ? 'Rendben' : 'TILOS'} – ${esc(x.text)}</li>`).join('')}</ul>
     </article>`;
   }).join('');
 
@@ -360,8 +397,16 @@ function render(routes) {
    6) ŰRLAP KEZELÉS
    ===================================================================== */
 const mode = () => document.querySelector('input[name=mode]:checked').value;
-function syncMode() { $('keyBox').hidden = mode() !== 'here'; $('demoHint').hidden = mode() !== 'demo'; }
-document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', syncMode));
+function syncMode() {
+  $('keyBox').hidden = mode() !== 'here'; $('demoHint').hidden = mode() !== 'demo'; $('freeHint').hidden = mode() !== 'free';
+}
+document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', () => {
+  // Kényelmi funkció: autó módban személyautós fogyasztás, egyébként kamionos (ha nem írtad át)
+  const c = $('cons');
+  if (mode() === 'free' && c.value === '30') c.value = '7';
+  if (mode() !== 'free' && c.value === '7') c.value = '30';
+  syncMode();
+}));
 
 // Alapértelmezett indulás: most (helyi idő), és a kulcs megjegyzése a böngészőben
 const now = new Date(); now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
@@ -378,6 +423,7 @@ $('form').addEventListener('submit', async e => {
   try {
     let routes;
     if (mode() === 'demo') routes = demoRoutes(truck, dep);
+    else if (mode() === 'free') routes = await freeRoutes($('from').value, $('to').value);
     else {
       const key = $('apikey').value.trim();
       if (!key) throw new Error('Add meg a HERE API kulcsot, vagy válts demó módra.');
