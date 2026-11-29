@@ -428,7 +428,7 @@ function drawSvg(routes) {
   $('map').querySelectorAll('path').forEach(p => p.addEventListener('click', () => highlight(+p.dataset.i)));
 }
 
-function highlight(i) {
+function highlight(i, keepView) {
   if (!map) $('map').querySelectorAll('path').forEach((p, j) => {
     p.setAttribute('stroke-width', j === i ? 8 : 4); p.style.opacity = j === i ? 1 : 0.45;
     if (j === i) p.parentNode.insertBefore(p, p.parentNode.querySelector('circle')); // előre hozzuk
@@ -437,7 +437,7 @@ function highlight(i) {
   if (lines[i]) {
     lines[i].bringToFront();
     extras.forEach(e => e.bringToFront());       // a kompok és a "fogó" vonalak maradjanak felül
-    map.fitBounds(lines[i].getBounds(), { padding: [30, 30] });
+    if (!keepView) map.fitBounds(lines[i].getBounds(), { padding: [30, 30] }); // húzás után ne ugorjon el a térkép
   }
   document.querySelectorAll('.route').forEach((el, j) => el.classList.toggle('active', j === i));
 }
@@ -445,7 +445,7 @@ function highlight(i) {
 /* Új köztes pont beszúrása oda, ahol az útvonalra kattintottál.
    A sorrendet úgy találjuk ki, hogy megnézzük: az útvonal hányadik pontjához van a legközelebb
    az új pont, illetve a már meglévő köztes pontok. */
-function addVia(latlng, route) {
+function insertPos(latlng, route) {
   const idxOf = p => {
     let best = 0, bd = Infinity;
     route.pts.forEach((q, i) => { const d = (q[0] - p.lat) ** 2 + (q[1] - p.lng) ** 2; if (d < bd) { bd = d; best = i; } });
@@ -454,8 +454,46 @@ function addVia(latlng, route) {
   const k = idxOf(latlng);
   let pos = 1;
   while (pos < wp.length - 1 && idxOf(wp[pos]) < k) pos++;
-  wp.splice(pos, 0, { lat: latlng.lat, lng: latlng.lng });
-  calculate(false);
+  return pos;   // ide kell beszúrni a wp tömbbe
+}
+
+/* Útvonal HÚZÁSA (egérrel és ujjal is), mint a Google Mapsben:
+   1. lenyomod a vonalon  2. húzod – egy szaggatott "gumiszalag" mutatja az új irányt  3. elengeded → új köztes pont.
+   Pointer eseményeket használunk, mert ezek egyformán működnek egérrel és érintéssel. */
+let drag = null;
+function setupLineDrag() {
+  if (!map) return;
+  const box = map.getContainer();
+  // capture = true: mi kapjuk meg előbb az eseményt, mint a Leaflet, így a térkép nem kezd el mozogni
+  box.addEventListener('pointerdown', e => {
+    const ri = e.target?.dataset?.ri;
+    if (ri === undefined || !wp || busy) return;
+    const r = shown[+ri]; if (!r || r.plan) return;      // a kompos (összerakott) útvonal nem húzható
+    e.stopPropagation(); e.preventDefault();
+    const ll = map.mouseEventToLatLng(e);
+    drag = { ri: +ri, pos: insertPos(ll, r), x: e.clientX, y: e.clientY, ll, moved: false, band: null, pin: null };
+  }, true);
+  document.addEventListener('pointermove', e => {
+    if (!drag) return;
+    if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 8) return; // 8 px alatt még csak koppintás
+    drag.moved = true;
+    drag.ll = map.mouseEventToLatLng(e);
+    const a = wp[drag.pos - 1], b = wp[drag.pos];
+    const pts = [[a.lat, a.lng], [drag.ll.lat, drag.ll.lng], [b.lat, b.lng]];
+    if (!drag.band) {
+      drag.band = L.polyline(pts, { color: '#222', weight: 3, dashArray: '6 6', interactive: false }).addTo(map);
+      drag.pin = L.marker(drag.ll, { icon: L.divIcon({ className: 'pin via', iconSize: [20, 20] }), interactive: false }).addTo(map);
+    } else { drag.band.setLatLngs(pts); drag.pin.setLatLng(drag.ll); }
+  });
+  const end = () => {
+    if (!drag) return;
+    const d = drag; drag = null;
+    if (d.band) d.band.remove(); if (d.pin) d.pin.remove();
+    if (d.moved) { wp.splice(d.pos, 0, { lat: d.ll.lat, lng: d.ll.lng }); calculate(false, true); }
+    else highlight(d.ri, true);                            // csak koppintás volt → kiemelés, zoom nélkül
+  };
+  document.addEventListener('pointerup', end);
+  document.addEventListener('pointercancel', end);
 }
 
 // A/B és a köztes pontok kirajzolása húzható jelölőként
@@ -473,14 +511,14 @@ function drawMarkers() {
       const ll = m.getLatLng(); wp[i] = { lat: ll.lat, lng: ll.lng };
       if (kind === 'start') $('from').value = coordText(wp[i]);
       if (kind === 'end') $('to').value = coordText(wp[i]);
-      calculate(false);
+      calculate(false, true);
     });
-    if (kind === 'via') m.on('click', () => { wp.splice(i, 1); calculate(false); }); // köztes pontra kattintás = törlés
+    if (kind === 'via') m.on('click', () => { wp.splice(i, 1); calculate(false, true); }); // köztes pontra kattintás = törlés
     markers.push(m);
   });
 }
 
-function render(routes) {
+function render(routes, keepView) {
   lines.forEach(l => l.remove()); extras.forEach(e => e.remove()); lines = []; extras = [];
   shown = routes;
   const best = routes[0], fastest = Math.min(...routes.map(r => r.sec));
@@ -516,16 +554,18 @@ function render(routes) {
   if (map) {
     routes.forEach((r, i) => {
       const l = L.polyline(r.pts, { color: COLORS[i % COLORS.length], weight: 4, dashArray: r.passable ? null : '8 8' }).addTo(map);
-      l.on('click', e => { highlight(i); if (wp && !r.plan) addVia(e.latlng, r); });
+      l.on('click', () => highlight(i, true));
       lines.push(l);
       // Széles, szinte átlátszó "fogó" vonal, hogy telefonon is könnyű legyen eltalálni az útvonalat
       const hit = L.polyline(r.pts, { color: '#000', weight: 22, opacity: 0.01 }).addTo(map);
-      hit.on('click', e => { highlight(i); if (wp && !r.plan) addVia(e.latlng, r); });
+      hit.on('click', () => highlight(i, true));
       extras.push(hit);
+      // a húzásnál ebből tudjuk meg, melyik útvonalat fogtad meg
+      [l, hit].forEach(x => { const el = x.getElement && x.getElement(); if (el) el.dataset.ri = i; });
       // Komp-szakaszok kék szaggatott vonallal
       r.ferries.forEach(f => extras.push(L.polyline(f.pts, { color: FERRY_COLOR, weight: 7, dashArray: '2 10', lineCap: 'round', interactive: false }).addTo(map)));
     });
-    highlight(0);
+    highlight(0, keepView);
   } else { drawSvg(routes); highlight(0); }
   drawMarkers();
   document.querySelectorAll('.route').forEach(el => el.addEventListener('click', () => highlight(+el.dataset.i)));
@@ -564,7 +604,7 @@ try { $('apikey').value = localStorage.getItem('hereKey') || ''; } catch (e) {}
 /* A fő számolás.
    fresh = true  → a beírt címeket újra megkeressük, a köztes pontok törlődnek (gombnyomás)
    fresh = false → a meglévő pontokkal számolunk (húzás, kattintás után) */
-async function calculate(fresh) {
+async function calculate(fresh, keepView) {
   if (busy) return;
   const num = id => parseFloat($(id).value) || 0;
   const truck = { weight: num('weight'), height: num('height'), width: num('width'), length: num('length'), axles: Math.round(num('axles')) };
@@ -591,10 +631,10 @@ async function calculate(fresh) {
       if (line) routes.push(await ferryPlanRoute(line, {
         mode: mode(), truck, dep, key, avoid, ferryH: num('ferryH'), ferryPrice: num('ferryLinePrice') }));
     }
-    render(addCosts(routes, costs));
+    render(addCosts(routes, costs), keepView);
     st.textContent = mode() === 'demo'
       ? `${routes.length} útvonal összehasonlítva. Demó módban az útvonal nem húzható.`
-      : `${routes.length} útvonal. Módosítás: kattints/érintsd meg az útvonalat → új pont kerül rá, azt húzd el. ` +
+      : `${routes.length} útvonal. Módosítás: fogd meg a vonalat és húzd el oda, amerre menjen. ` +
         `Az A és B pont is húzható. Köztes pontra kattintva törlöd. (${wp.length - 2} köztes pont)`;
   } catch (err) {
     st.className = 'err'; st.textContent = err.message;
@@ -604,6 +644,7 @@ async function calculate(fresh) {
 $('form').addEventListener('submit', e => { e.preventDefault(); calculate(true); });
 
 syncMode();
+setupLineDrag();
 calculate(true); // induláskor rögtön lefut a demó
 }
 </script>
