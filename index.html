@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kamion útvonaltervező</title>
+<!-- Leaflet: ingyenes térkép-könyvtár, OpenStreetMap csempékkel -->
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+/* ---------- Alap színek (világos / sötét mód automatikusan) ---------- */
+:root{color-scheme:light dark;
+  --bg:light-dark(#f4f1ea,#15171a); --panel:light-dark(#ffffff,#1f2226);
+  --ink:light-dark(#1b1d21,#eceae4); --muted:light-dark(#62656b,#9a9ca1);
+  --line:light-dark(#dcd8ce,#33373d); --accent:#e4572e; --ok:#2f8f4e; --bad:#c62828}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{padding:16px max(4vw,16px);border-bottom:4px solid var(--accent);background:var(--panel)}
+header h1{margin:0;font-size:clamp(22px,3vw,32px);line-height:1.1}
+header p{margin:4px 0 0;color:var(--muted);font-size:14px}
+
+/* ---------- Elrendezés: bal oldalt űrlap, jobbra térkép + eredmények ---------- */
+main{display:grid;grid-template-columns:340px minmax(0,1fr);gap:16px;padding:16px max(4vw,16px)}
+@media(max-width:860px){main{grid-template-columns:minmax(0,1fr)}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}
+fieldset{border:0;margin:0 0 14px;padding:0}
+legend{font-weight:700;margin-bottom:6px}
+label{display:block;font-size:14px;color:var(--muted);margin:8px 0 2px}
+input,select,button{font:inherit;font-size:16px}
+input{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+input:focus,button:focus-visible{outline:3px solid color-mix(in srgb,var(--accent) 50%,transparent);outline-offset:1px}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
+.modes{display:flex;gap:8px}
+.modes label{flex:1;margin:0;display:flex;align-items:center;gap:6px;padding:10px;border:1px solid var(--line);border-radius:6px;color:var(--ink);cursor:pointer}
+.modes input{width:auto}
+.hint{font-size:13px;color:var(--muted);margin:6px 0 0}
+button.go{width:100%;min-height:46px;margin-top:6px;border:0;border-radius:8px;background:var(--accent);color:#fff;font-weight:700;cursor:pointer}
+button.go:disabled{opacity:.6;cursor:wait}
+#map{height:420px;border-radius:10px;border:1px solid var(--line)}
+#status{margin:10px 0;font-size:14px}
+#status.err{color:var(--bad);font-weight:600}
+
+/* ---------- Eredmény kártyák ---------- */
+.route{border-left:6px solid var(--c);cursor:pointer;margin-top:12px}
+.route.active{box-shadow:0 0 0 2px var(--c)}
+.route h3{margin:0 0 4px;font-size:18px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.badge{font-size:12px;font-weight:700;padding:2px 8px;border-radius:99px;color:#fff;background:var(--ok)}
+.badge.bad{background:var(--bad)} .badge.fast{background:#2e86ab}
+.total{font-size:28px;font-weight:800;white-space:nowrap}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:10px 0}
+.grid div{background:var(--bg);border-radius:6px;padding:8px}
+.grid small{display:block;color:var(--muted);font-size:13px}
+.grid b{white-space:nowrap}
+ul{margin:4px 0;padding-left:18px;font-size:14px}
+li.bad{color:var(--bad);font-weight:600} li.ok{color:var(--ok)}
+.diff{color:var(--muted);font-size:14px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Kamion útvonaltervező</h1>
+  <p>Útvonalak összehasonlítása üzemanyag + útdíj alapján, korlátozások ellenőrzésével</p>
+</header>
+
+<main>
+<!-- ================= ŰRLAP ================= -->
+<form class="card" id="form">
+  <fieldset>
+    <legend>Adatforrás</legend>
+    <div class="modes">
+      <label><input type="radio" name="mode" value="demo" checked> Demó</label>
+      <label><input type="radio" name="mode" value="here"> HERE API</label>
+    </div>
+    <div id="keyBox" hidden>
+      <label for="apikey">HERE API kulcs</label>
+      <input id="apikey" type="password" autocomplete="off" placeholder="ide másold a kulcsot">
+      <p class="hint">Ingyenes kulcs: platform.here.com → regisztráció → API Keys. A kulcs csak a böngésződben marad.</p>
+    </div>
+    <p class="hint" id="demoHint">Demó módban 3 kitalált útvonal: Marosvásárhely → Budapest. A díjak és korlátozások csak példák!</p>
+  </fieldset>
+
+  <fieldset>
+    <legend>Útvonal</legend>
+    <label for="from">Indulás</label><input id="from" value="Marosvásárhely">
+    <label for="to">Cél</label><input id="to" value="Budapest">
+    <label for="dep">Indulás ideje</label><input id="dep" type="datetime-local">
+  </fieldset>
+
+  <fieldset>
+    <legend>Kamion</legend>
+    <div class="row2">
+      <div><label for="weight">Össztömeg (t)</label><input id="weight" type="number" step="0.5" value="40"></div>
+      <div><label for="axles">Tengelyek</label><input id="axles" type="number" min="2" max="9" value="5"></div>
+      <div><label for="height">Magasság (m)</label><input id="height" type="number" step="0.05" value="4.0"></div>
+      <div><label for="width">Szélesség (m)</label><input id="width" type="number" step="0.05" value="2.55"></div>
+      <div><label for="length">Hossz (m)</label><input id="length" type="number" step="0.1" value="16.5"></div>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Költségek</legend>
+    <div class="row2">
+      <div><label for="cons">Fogyasztás (L/100 km)</label><input id="cons" type="number" step="0.5" value="30"></div>
+      <div><label for="price">Gázolaj (lej/L)</label><input id="price" type="number" step="0.01" value="7.50"></div>
+      <div><label for="wage">Sofőr (lej/óra)</label><input id="wage" type="number" step="1" value="0"></div>
+    </div>
+    <p class="hint">A sofőr óradíjával a hosszabb menetidő is „pénzbe kerül”. Ha 0, akkor nem számít.</p>
+  </fieldset>
+
+  <button class="go" id="go" type="submit">Útvonal számítása</button>
+</form>
+
+<!-- ================= TÉRKÉP + EREDMÉNYEK ================= -->
+<section>
+  <div id="map"></div>
+  <div id="status"></div>
+  <div id="results"></div>
+</section>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+{
+/* =====================================================================
+   1) SEGÉDFÜGGVÉNYEK
+   ===================================================================== */
+const $ = id => document.getElementById(id);
+const fmt = (n, d = 0) => n.toLocaleString('hu-HU', { minimumFractionDigits: d, maximumFractionDigits: d });
+const fmtTime = sec => { const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60); return `${h} ó ${m} p`; };
+// HTML-escape: külső adatot (pl. API válasz) soha ne tegyünk be nyersen a HTML-be
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+
+// Két koordináta közti légvonal (km) – Haversine-képlet
+function haversine([lat1, lon1], [lat2, lon2]) {
+  const R = 6371, rad = x => x * Math.PI / 180;
+  const dLat = rad(lat2 - lat1), dLon = rad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+const pathKm = pts => pts.slice(1).reduce((s, p, i) => s + haversine(pts[i], p), 0);
+
+/* HERE "flexible polyline" dekódoló.
+   A HERE tömörítve küldi az útvonal pontjait egy szövegben; ez visszaalakítja [lat, lng] tömbbé. */
+function decodeFlexPolyline(str) {
+  const TABLE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const nums = []; let val = 0, shift = 0;
+  for (const ch of str) {                       // 1. lépés: változó hosszú egész számok kiolvasása
+    const v = TABLE.indexOf(ch);
+    val += (v & 31) * 2 ** shift;
+    if (v & 32) shift += 5; else { nums.push(val); val = 0; shift = 0; }
+  }
+  const header = nums[1];                       // nums[0] = verzió
+  const prec = header & 15, third = (header >> 4) & 7;
+  const factor = 10 ** prec, stride = third ? 3 : 2;
+  const pts = []; let lat = 0, lng = 0;
+  for (let i = 2; i + 1 < nums.length; i += stride) { // 2. lépés: előjel visszaállítása + összegzés
+    const dec = n => (n % 2 ? -(n + 1) / 2 : n / 2);
+    lat += dec(nums[i]); lng += dec(nums[i + 1]);
+    pts.push([lat / factor, lng / factor]);
+  }
+  return pts;
+}
+
+/* =====================================================================
+   2) DEMÓ ADATOK (kitalált, csak a logika bemutatására!)
+   ===================================================================== */
+const DEMO_ROUTES = [
+  { name: 'Kolozsvár – Nagyvárad – Ártánd', kmh: 66,
+    pts: [[46.54,24.56],[46.77,23.59],[47.06,21.93],[47.12,21.75],[47.22,21.54],[47.32,21.11],[47.18,20.20],[47.50,19.04]],
+    tolls: [{ name: 'RO matrica (példa)', value: 55 }, { name: 'HU-GO km-arányos (példa)', value: 480 }],
+    restr: [{ type: 'height', limit: 3.9, where: 'Aluljáró egy városi szakaszon (példa)' },
+            { type: 'weekend', where: 'Magyarország, hétvégi tilalom (példa)' }] },
+  { name: 'Gyulafehérvár – Déva – Arad – Nagylak', kmh: 78,
+    pts: [[46.54,24.56],[46.48,24.10],[46.07,23.58],[45.88,22.90],[46.18,21.31],[46.17,20.73],[46.25,20.15],[46.90,19.69],[47.50,19.04]],
+    tolls: [{ name: 'RO matrica (példa)', value: 55 }, { name: 'HU-GO km-arányos (példa)', value: 690 }],
+    restr: [{ type: 'weekend', where: 'Magyarország, hétvégi tilalom (példa)' }] },
+  { name: 'Zilah – Szatmárnémeti – Nyíregyháza', kmh: 62,
+    pts: [[46.54,24.56],[46.77,23.59],[47.18,23.06],[47.79,22.88],[47.95,21.72],[47.73,20.80],[47.50,19.04]],
+    tolls: [{ name: 'RO matrica (példa)', value: 55 }, { name: 'HU-GO km-arányos (példa)', value: 560 }],
+    restr: [{ type: 'weight', limit: 32, where: 'Híd súlykorlátozással (példa)' },
+            { type: 'weekend', where: 'Magyarország, hétvégi tilalom (példa)' }] }
+];
+const ROAD_FACTOR = 1.2; // a légvonal ~20%-kal rövidebb, mint a valódi út (becslés)
+
+// Egy demó korlátozás ellenőrzése a kamion adataival
+function checkRestriction(r, truck, dep) {
+  switch (r.type) {
+    case 'height': return { ok: truck.height <= r.limit, text: `${r.where}: max. ${fmt(r.limit, 1)} m magasság` };
+    case 'weight': return { ok: truck.weight <= r.limit, text: `${r.where}: max. ${fmt(r.limit)} t` };
+    case 'weekend': {
+      // Egyszerűsítés: csak az indulás időpontját nézzük (szombat 22:00 – vasárnap 22:00, 7,5 t felett)
+      const d = dep.getDay(), h = dep.getHours();
+      const banned = truck.weight > 7.5 && ((d === 6 && h >= 22) || (d === 0 && h < 22));
+      return { ok: !banned, text: `${r.where}: szombat 22:00 – vasárnap 22:00, 7,5 t felett` };
+    }
+  }
+  return { ok: true, text: r.where };
+}
+
+function demoRoutes(truck, dep) {
+  return DEMO_ROUTES.map(r => {
+    const km = pathKm(r.pts) * ROAD_FACTOR;
+    return { name: r.name, pts: r.pts, km, sec: km / r.kmh * 3600,
+             tolls: r.tolls, restr: r.restr.map(x => checkRestriction(x, truck, dep)) };
+  });
+}
+
+/* =====================================================================
+   3) VALÓDI ADATOK – HERE API
+   ===================================================================== */
+async function hereJson(url) {
+  const res = await fetch(url);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`HERE hiba (${res.status}): ${data.title || data.error_description || data.cause || 'ismeretlen'}`);
+  return data;
+}
+
+// Szöveges cím → koordináta
+async function geocode(q, key) {
+  const d = await hereJson(`https://geocode.search.hereapi.com/v1/geocode?q=${encodeURIComponent(q)}&limit=1&apiKey=${encodeURIComponent(key)}`);
+  if (!d.items?.length) throw new Error(`Nem található hely: ${q}`);
+  return d.items[0].position; // { lat, lng }
+}
+
+async function hereRoutes(from, to, truck, dep, key) {
+  const [o, d] = await Promise.all([geocode(from, key), geocode(to, key)]);
+  const p = new URLSearchParams({
+    transportMode: 'truck', origin: `${o.lat},${o.lng}`, destination: `${d.lat},${d.lng}`,
+    return: 'polyline,summary,tolls', alternatives: '2', currency: 'RON',
+    departureTime: dep.toISOString().slice(0, 19) + 'Z', apiKey: key,
+    // A kamion méretei: HERE kg-ot és cm-t vár
+    'vehicle[grossWeight]': Math.round(truck.weight * 1000),
+    'vehicle[height]': Math.round(truck.height * 100),
+    'vehicle[width]': Math.round(truck.width * 100),
+    'vehicle[length]': Math.round(truck.length * 100),
+    'vehicle[axleCount]': truck.axles
+  });
+  const data = await hereJson(`https://router.hereapi.com/v8/routes?${p}`);
+  if (!data.routes?.length) throw new Error('A HERE nem talált útvonalat ezzel a kamionnal.');
+
+  return data.routes.map((rt, i) => {
+    const out = { name: `Útvonal ${i + 1}`, km: 0, sec: 0, pts: [], tolls: [], restr: [] };
+    for (const s of rt.sections) {
+      out.km += s.summary.length / 1000;
+      out.sec += s.summary.duration;
+      out.pts.push(...decodeFlexPolyline(s.polyline));
+      for (const t of s.tolls || []) {
+        const fare = t.fares?.[0]; if (!fare) continue;          // több fizetési mód is lehet → az elsőt vesszük
+        const pr = fare.convertedPrice || fare.price;
+        out.tolls.push({ name: `${t.countryCode || ''} ${t.tollSystem || 'útdíj'}`.trim(), value: pr.value, cur: pr.currency });
+      }
+      // A "notices" jelzi, ha az útvonal megsért egy korlátozást (critical = nem járható)
+      for (const n of s.notices || []) out.restr.push({ ok: n.severity !== 'critical', text: n.title || n.code });
+    }
+    if (!out.restr.length) out.restr.push({ ok: true, text: 'A HERE nem jelzett korlátozássértést' });
+    return out;
+  });
+}
+
+/* =====================================================================
+   4) KÖLTSÉGSZÁMÍTÁS + RANGSOR
+   ===================================================================== */
+function addCosts(routes, c) {
+  routes.forEach(r => {
+    r.fuelL = r.km * c.cons / 100;
+    r.fuelCost = r.fuelL * c.price;
+    r.tollCost = r.tolls.filter(t => !t.cur || t.cur === 'RON').reduce((s, t) => s + t.value, 0);
+    r.wageCost = r.sec / 3600 * c.wage;
+    r.total = r.fuelCost + r.tollCost + r.wageCost;
+    r.passable = r.restr.every(x => x.ok);
+  });
+  // Rendezés: előbb a járható útvonalak, azon belül a legolcsóbb elöl
+  return routes.sort((a, b) => (b.passable - a.passable) || (a.total - b.total));
+}
+
+/* =====================================================================
+   5) TÉRKÉP ÉS MEGJELENÍTÉS
+   ===================================================================== */
+const COLORS = ['#e4572e', '#2e86ab', '#7a9e3b'];
+let map = null, lines = [];
+if (window.L) {
+  map = L.map('map').setView([46.9, 22.3], 7);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, attribution: '© OpenStreetMap' }).addTo(map);
+}
+
+/* Tartalék térkép: ha a Leaflet nem tölt be (pl. nincs internet), SVG-vel rajzoljuk ki
+   az útvonalakat háttértérkép nélkül. Egyszerű vetítés: lng → x, lat → y. */
+function drawSvg(routes) {
+  const all = routes.flatMap(r => r.pts);
+  const ext = (f, i) => all.reduce((m, p) => f(m, p[i]), all[0][i]); // reduce: nagy tömbnél is biztonságos
+  const minLa = ext(Math.min, 0), maxLa = ext(Math.max, 0), minLo = ext(Math.min, 1), maxLo = ext(Math.max, 1);
+  const k = Math.cos((minLa + maxLa) / 2 * Math.PI / 180);   // hosszúsági fok "rövidülése"
+  const W = 1000, H = 600, pad = 50;
+  const s = Math.min((W - 2 * pad) / ((maxLo - minLo) * k || 1), (H - 2 * pad) / ((maxLa - minLa) || 1));
+  const ox = (W - (maxLo - minLo) * k * s) / 2, oy = (H - (maxLa - minLa) * s) / 2;
+  const xy = ([la, lo]) => [ox + (lo - minLo) * k * s, H - oy - (la - minLa) * s];
+  const paths = routes.map((r, i) => {
+    const d = r.pts.map((p, j) => (j ? 'L' : 'M') + xy(p).map(v => v.toFixed(1)).join(' ')).join('');
+    return `<path data-i="${i}" d="${d}" fill="none" stroke="${COLORS[i % COLORS.length]}" stroke-width="4"
+      stroke-linejoin="round" stroke-linecap="round" ${r.passable ? '' : 'stroke-dasharray="12 10"'}/>`;
+  }).join('');
+  const pin = (p, label) => { const [x, y] = xy(p);
+    return `<circle cx="${x}" cy="${y}" r="9" fill="var(--ink)"/><text x="${x}" y="${y - 16}" text-anchor="middle"
+      font-size="26" font-weight="700" fill="var(--ink)">${esc(label)}</text>`; };
+  const r0 = routes[0].pts;
+  $('map').innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet">
+    ${paths}${pin(r0[0], $('from').value)}${pin(r0[r0.length - 1], $('to').value)}</svg>`;
+  $('map').querySelectorAll('path').forEach(p => p.addEventListener('click', () => highlight(+p.dataset.i)));
+}
+
+function highlight(i) {
+  if (!map) $('map').querySelectorAll('path').forEach((p, j) => {
+    p.setAttribute('stroke-width', j === i ? 8 : 4); p.style.opacity = j === i ? 1 : 0.45;
+    if (j === i) p.parentNode.insertBefore(p, p.parentNode.querySelector('circle')); // előre hozzuk
+  });
+  lines.forEach((l, j) => l.setStyle({ weight: j === i ? 7 : 4, opacity: j === i ? 1 : 0.45 }));
+  if (lines[i]) { lines[i].bringToFront(); map.fitBounds(lines[i].getBounds(), { padding: [20, 20] }); }
+  document.querySelectorAll('.route').forEach((el, j) => el.classList.toggle('active', j === i));
+}
+
+function render(routes) {
+  lines.forEach(l => l.remove()); lines = [];
+  const best = routes[0], fastest = Math.min(...routes.map(r => r.sec));
+  $('results').innerHTML = routes.map((r, i) => {
+    const color = COLORS[i % COLORS.length];
+    const badges = [
+      i === 0 && r.passable ? '<span class="badge">Legjobb</span>' : '',
+      r.sec === fastest ? '<span class="badge fast">Leggyorsabb</span>' : '',
+      !r.passable ? '<span class="badge bad">Nem járható ezzel a kamionnal</span>' : ''
+    ].join('');
+    const diff = i > 0 ? `<span class="diff">+${fmt(r.total - best.total)} lej a legjobbhoz képest</span>` : '';
+    return `<article class="card route" style="--c:${color}" data-i="${i}">
+      <h3>${i + 1}. ${esc(r.name)} ${badges}</h3>
+      <div class="total">${fmt(r.total)} lej</div>${diff}
+      <div class="grid">
+        <div><small>Távolság</small><b>${fmt(r.km)} km</b></div>
+        <div><small>Menetidő</small><b>${fmtTime(r.sec)}</b></div>
+        <div><small>Üzemanyag</small><b>${fmt(r.fuelL)} L · ${fmt(r.fuelCost)} lej</b></div>
+        <div><small>Útdíj</small><b>${fmt(r.tollCost)} lej</b></div>
+        ${r.wageCost ? `<div><small>Sofőr</small><b>${fmt(r.wageCost)} lej</b></div>` : ''}
+      </div>
+      <small>Útdíjak:</small>
+      <ul>${r.tolls.length ? r.tolls.map(t => `<li>${esc(t.name)}: ${fmt(t.value)} ${esc(t.cur || 'lej')}</li>`).join('') : '<li>nincs</li>'}</ul>
+      <small>Korlátozások:</small>
+      <ul>${r.restr.map(x => `<li class="${x.ok ? 'ok' : 'bad'}">${x.ok ? 'Rendben' : 'TILOS'} – ${esc(x.text)}</li>`).join('')}</ul>
+    </article>`;
+  }).join('');
+
+  if (map) {
+    routes.forEach((r, i) => {
+      const l = L.polyline(r.pts, { color: COLORS[i % COLORS.length], weight: 4, dashArray: r.passable ? null : '8 8' }).addTo(map);
+      l.on('click', () => highlight(i));
+      lines.push(l);
+    });
+    highlight(0);
+  } else { drawSvg(routes); highlight(0); }
+  document.querySelectorAll('.route').forEach(el => el.addEventListener('click', () => highlight(+el.dataset.i)));
+}
+
+/* =====================================================================
+   6) ŰRLAP KEZELÉS
+   ===================================================================== */
+const mode = () => document.querySelector('input[name=mode]:checked').value;
+function syncMode() { $('keyBox').hidden = mode() !== 'here'; $('demoHint').hidden = mode() !== 'demo'; }
+document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', syncMode));
+
+// Alapértelmezett indulás: most (helyi idő), és a kulcs megjegyzése a böngészőben
+const now = new Date(); now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+$('dep').value = now.toISOString().slice(0, 16);
+try { $('apikey').value = localStorage.getItem('hereKey') || ''; } catch (e) {}
+
+$('form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const num = id => parseFloat($(id).value) || 0;
+  const truck = { weight: num('weight'), height: num('height'), width: num('width'), length: num('length'), axles: Math.round(num('axles')) };
+  const costs = { cons: num('cons'), price: num('price'), wage: num('wage') };
+  const dep = $('dep').value ? new Date($('dep').value) : new Date();
+  const st = $('status'); st.className = ''; st.textContent = 'Számolás…'; $('go').disabled = true;
+  try {
+    let routes;
+    if (mode() === 'demo') routes = demoRoutes(truck, dep);
+    else {
+      const key = $('apikey').value.trim();
+      if (!key) throw new Error('Add meg a HERE API kulcsot, vagy válts demó módra.');
+      try { localStorage.setItem('hereKey', key); } catch (e) {}
+      routes = await hereRoutes($('from').value, $('to').value, truck, dep, key);
+    }
+    render(addCosts(routes, costs));
+    st.textContent = `${routes.length} útvonal összehasonlítva. Kattints egy kártyára, hogy kiemeld a térképen.`;
+  } catch (err) {
+    st.className = 'err'; st.textContent = err.message;
+  } finally { $('go').disabled = false; }
+});
+
+syncMode();
+$('form').requestSubmit(); // induláskor rögtön lefut a demó
+}
+</script>
+</body>
+</html>
