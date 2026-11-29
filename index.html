@@ -26,7 +26,7 @@ fieldset{border:0;margin:0 0 14px;padding:0}
 legend{font-weight:700;margin-bottom:6px}
 label{display:block;font-size:14px;color:var(--muted);margin:8px 0 2px}
 input,select,button{font:inherit;font-size:16px}
-input{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+input,select{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
 input:focus,button:focus-visible{outline:3px solid color-mix(in srgb,var(--accent) 50%,transparent);outline-offset:1px}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
 .modes{display:flex;flex-wrap:wrap;gap:8px}
@@ -92,7 +92,14 @@ label.check input{width:22px;height:22px}
     <label for="from">Indulás</label><input id="from" value="Marosvásárhely">
     <label for="to">Cél</label><input id="to" value="Budapest">
     <label for="dep">Indulás ideje</label><input id="dep" type="datetime-local">
-    <label class="check"><input id="avoidFerry" type="checkbox"> Komp elkerülése</label>
+    <label class="check"><input id="avoidFerry" type="checkbox"> Komp elkerülése (az API által talált kompoknál)</label>
+    <label for="ferryLine">Komp útvonal hozzáadása (opcionális)</label>
+    <select id="ferryLine"><option value="">– nincs –</option></select>
+    <div class="row2" id="ferryBox" hidden>
+      <div><label for="ferryH">Hajóút (óra)</label><input id="ferryH" type="number" step="0.25"></div>
+      <div><label for="ferryLinePrice">Ára (lej)</label><input id="ferryLinePrice" type="number" step="10" value="0"></div>
+    </div>
+    <p class="hint" id="ferryHint" hidden>Külön kártyán számolja: autó a kikötőig + hajó + autó a célig. A hajóidő csak kb. érték – írd át a menetrend szerint, az árat a kompjárat honlapjáról.</p>
   </fieldset>
 
   <fieldset>
@@ -327,15 +334,53 @@ async function freeRoutes(pts, avoidFerry) {
   });
 }
 
+/* 4c) Kézzel választott komp: autó a kikötőig + hajó + autó a kikötőtől.
+   Az API-k a hosszú kompokat ritkán választják maguktól, ezért így kényszerítjük.
+   A hajóidők csak KÖZELÍTŐ értékek – a felhasználó átírhatja. */
+const FERRY_LINES = [
+  { id: 'hh', a: { name: 'Helsingør',   lat: 56.0335, lng: 12.6155 }, b: { name: 'Helsingborg', lat: 56.0440, lng: 12.6930 }, h: 0.33, km: 4 },
+  { id: 'pr', a: { name: 'Puttgarden',  lat: 54.5010, lng: 11.2260 }, b: { name: 'Rødby',       lat: 54.6560, lng: 11.3540 }, h: 0.75, km: 19 },
+  { id: 'st', a: { name: 'Świnoujście', lat: 53.9100, lng: 14.2700 }, b: { name: 'Trelleborg',  lat: 55.3700, lng: 13.1500 }, h: 7,    km: 175 },
+  { id: 'rt', a: { name: 'Rostock',     lat: 54.1500, lng: 12.1000 }, b: { name: 'Trelleborg',  lat: 55.3700, lng: 13.1500 }, h: 6,    km: 170 },
+  { id: 'tt', a: { name: 'Travemünde',  lat: 53.9600, lng: 10.8700 }, b: { name: 'Trelleborg',  lat: 55.3700, lng: 13.1500 }, h: 8.5,  km: 230 },
+  { id: 'gk', a: { name: 'Gdynia',      lat: 54.5300, lng: 18.5300 }, b: { name: 'Karlskrona',  lat: 56.1600, lng: 15.5900 }, h: 10.5, km: 270 },
+  { id: 'bo', a: { name: 'Bechet',      lat: 43.7700, lng: 23.9600 }, b: { name: 'Oryahovo',    lat: 43.7330, lng: 23.9670 }, h: 0.4,  km: 2 }
+];
+
+async function ferryPlanRoute(line, ctx) {
+  const o = wp[0], d = wp[wp.length - 1];
+  const km = (p, q) => haversine([p.lat, p.lng], [q.lat, q.lng]);
+  // Melyik irányba megyünk át? Amelyik összesen rövidebb autóutat ad.
+  let A = line.a, B = line.b;
+  if (km(o, B) + km(A, d) < km(o, A) + km(B, d)) [A, B] = [B, A];
+  const once = async (pts, dep) => (ctx.mode === 'here'
+    ? await hereRoutes(pts, ctx.truck, dep, ctx.key, ctx.avoid)
+    : await freeRoutes(pts, ctx.avoid))[0];
+  const r1 = await once([o, A], ctx.dep);
+  // A második szakasz indulása = indulás + autózás a kikötőig + hajóút (HERE-nél ez számít a tiltásoknál)
+  const r2 = await once([B, d], new Date(ctx.dep.getTime() + (r1.sec + ctx.ferryH * 3600) * 1000));
+  const ferry = { name: `${A.name} – ${B.name} (választott)`, km: line.km, pts: [[A.lat, A.lng], [B.lat, B.lng]], price: ctx.ferryPrice };
+  return {
+    name: `Komppal: ${A.name} → ${B.name}`, plan: true,
+    km: r1.km + line.km + r2.km, sec: r1.sec + ctx.ferryH * 3600 + r2.sec,
+    pts: [...r1.pts, ...r2.pts],              // a két szakasz között egyenes vonal = a hajóút
+    ferries: [...r1.ferries, ferry, ...r2.ferries],
+    tolls: [...r1.tolls, ...r2.tolls], tollNote: r1.tollNote,
+    restr: [...r1.restr, ...r2.restr].filter((x, i, arr) => arr.findIndex(y => y.text === x.text) === i) // ismétlések nélkül
+  };
+}
+
 /* =====================================================================
    5) KÖLTSÉGSZÁMÍTÁS + RANGSOR
    ===================================================================== */
 function addCosts(routes, c) {
   routes.forEach(r => {
-    r.fuelL = r.km * c.cons / 100;
+    r.seaKm = r.ferries.reduce((s, f) => s + f.km, 0);  // a hajón megtett km nem fogyaszt üzemanyagot
+    r.fuelL = (r.km - r.seaKm) * c.cons / 100;
     r.fuelCost = r.fuelL * c.price;
     r.tollCost = r.tolls.filter(t => !t.cur || t.cur === 'RON').reduce((s, t) => s + t.value, 0);
-    r.ferryCost = r.ferries.length * c.ferry;   // az API-k nem adják meg a komp árát → átkelésenként a te áraddal számolunk
+    // Az API-k nem adják meg a komp árát → a választott kompnál a saját árát, a többinél az általános árat vesszük
+    r.ferryCost = r.ferries.reduce((s, f) => s + (f.price ?? c.ferry), 0);
     r.wageCost = r.sec / 3600 * c.wage;
     r.total = r.fuelCost + r.tollCost + r.ferryCost + r.wageCost;
     r.passable = r.restr.every(x => x.ok !== false); // ok: null = csak információ, nem tiltás
@@ -452,7 +497,7 @@ function render(routes) {
       <h3>${i + 1}. ${esc(r.name)} ${badges}</h3>
       <div class="total">${fmt(r.total)} lej</div>${diff}
       <div class="grid">
-        <div><small>Távolság</small><b>${fmt(r.km)} km</b></div>
+        <div><small>Távolság</small><b>${fmt(r.km)} km</b>${r.seaKm >= 1 ? `<small>ebből ${fmt(r.seaKm)} km vízen</small>` : ''}</div>
         <div><small>Menetidő</small><b>${fmtTime(r.sec)}</b></div>
         <div><small>Üzemanyag</small><b>${fmt(r.fuelL)} L · ${fmt(r.fuelCost)} lej</b></div>
         <div><small>Útdíj</small><b>${fmt(r.tollCost)} lej</b></div>
@@ -471,11 +516,11 @@ function render(routes) {
   if (map) {
     routes.forEach((r, i) => {
       const l = L.polyline(r.pts, { color: COLORS[i % COLORS.length], weight: 4, dashArray: r.passable ? null : '8 8' }).addTo(map);
-      l.on('click', e => { highlight(i); if (wp) addVia(e.latlng, r); });
+      l.on('click', e => { highlight(i); if (wp && !r.plan) addVia(e.latlng, r); });
       lines.push(l);
       // Széles, szinte átlátszó "fogó" vonal, hogy telefonon is könnyű legyen eltalálni az útvonalat
       const hit = L.polyline(r.pts, { color: '#000', weight: 22, opacity: 0.01 }).addTo(map);
-      hit.on('click', e => { highlight(i); if (wp) addVia(e.latlng, r); });
+      hit.on('click', e => { highlight(i); if (wp && !r.plan) addVia(e.latlng, r); });
       extras.push(hit);
       // Komp-szakaszok kék szaggatott vonallal
       r.ferries.forEach(f => extras.push(L.polyline(f.pts, { color: FERRY_COLOR, weight: 7, dashArray: '2 10', lineCap: 'round', interactive: false }).addTo(map)));
@@ -502,6 +547,14 @@ document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('c
 }));
 // A komp kapcsoló azonnal újraszámol, ha már van útvonal
 $('avoidFerry').addEventListener('change', () => { if (wp && mode() !== 'demo') calculate(false); });
+// Kompjáratok a legördülő listába
+$('ferryLine').innerHTML += FERRY_LINES.map(f => `<option value="${f.id}">${esc(f.a.name)} – ${esc(f.b.name)} (kb. ${fmt(f.h, 1)} óra)</option>`).join('');
+$('ferryLine').addEventListener('change', () => {
+  const f = FERRY_LINES.find(x => x.id === $('ferryLine').value);
+  $('ferryBox').hidden = $('ferryHint').hidden = !f;
+  if (f) $('ferryH').value = f.h;
+  if (wp && mode() !== 'demo') calculate(false);
+});
 
 // Alapértelmezett indulás: most (helyi idő), és a kulcs megjegyzése a böngészőben
 const now = new Date(); now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
@@ -534,6 +587,9 @@ async function calculate(fresh) {
         wp = [o, d];
       }
       routes = mode() === 'here' ? await hereRoutes(wp, truck, dep, key, avoid) : await freeRoutes(wp, avoid);
+      const line = FERRY_LINES.find(x => x.id === $('ferryLine').value);
+      if (line) routes.push(await ferryPlanRoute(line, {
+        mode: mode(), truck, dep, key, avoid, ferryH: num('ferryH'), ferryPrice: num('ferryLinePrice') }));
     }
     render(addCosts(routes, costs));
     st.textContent = mode() === 'demo'
