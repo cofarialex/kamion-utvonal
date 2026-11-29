@@ -53,6 +53,13 @@ button.go:disabled{opacity:.6;cursor:wait}
 ul{margin:4px 0;padding-left:18px;font-size:14px}
 li.bad{color:var(--bad);font-weight:600} li.ok{color:var(--ok)}
 .diff{color:var(--muted);font-size:14px}
+.badge.ferry{background:#1565c0}
+label.check{display:flex;align-items:center;gap:8px;color:var(--ink);margin-top:12px;min-height:44px}
+label.check input{width:22px;height:22px}
+/* Húzható pontok a térképen */
+.pin{display:grid;place-items:center;border-radius:50%;color:#fff;font:800 14px/1 system-ui,sans-serif;
+  border:3px solid #fff;box-shadow:0 1px 5px rgba(0,0,0,.45);cursor:grab}
+.pin.start{background:#2f8f4e}.pin.end{background:#c62828}.pin.via{background:#fff;border-color:var(--accent)}
 </style>
 </head>
 <body>
@@ -85,6 +92,7 @@ li.bad{color:var(--bad);font-weight:600} li.ok{color:var(--ok)}
     <label for="from">Indulás</label><input id="from" value="Marosvásárhely">
     <label for="to">Cél</label><input id="to" value="Budapest">
     <label for="dep">Indulás ideje</label><input id="dep" type="datetime-local">
+    <label class="check"><input id="avoidFerry" type="checkbox"> Komp elkerülése</label>
   </fieldset>
 
   <fieldset>
@@ -104,8 +112,9 @@ li.bad{color:var(--bad);font-weight:600} li.ok{color:var(--ok)}
       <div><label for="cons">Fogyasztás (L/100 km)</label><input id="cons" type="number" step="0.5" value="30"></div>
       <div><label for="price">Gázolaj (lej/L)</label><input id="price" type="number" step="0.01" value="7.50"></div>
       <div><label for="wage">Sofőr (lej/óra)</label><input id="wage" type="number" step="1" value="0"></div>
+      <div><label for="ferryPrice">Komp (lej/átkelés)</label><input id="ferryPrice" type="number" step="1" value="0"></div>
     </div>
-    <p class="hint">A sofőr óradíjával a hosszabb menetidő is „pénzbe kerül”. Ha 0, akkor nem számít.</p>
+    <p class="hint">A sofőr óradíjával a hosszabb menetidő is „pénzbe kerül”. A komp árát az API-k nem adják meg, ezért írd be te (pl. a kompjárat honlapjáról). Ha 0, nem számít.</p>
   </fieldset>
 
   <button class="go" id="go" type="submit">Útvonal számítása</button>
@@ -202,32 +211,51 @@ function demoRoutes(truck, dep) {
   return DEMO_ROUTES.map(r => {
     const km = pathKm(r.pts) * ROAD_FACTOR;
     return { name: r.name, pts: r.pts, km, sec: km / r.kmh * 3600,
-             tolls: r.tolls, restr: r.restr.map(x => checkRestriction(x, truck, dep)) };
+             tolls: r.tolls, ferries: [], restr: r.restr.map(x => checkRestriction(x, truck, dep)) };
   });
 }
 
 /* =====================================================================
-   3) VALÓDI ADATOK – HERE API
+   3) CÍMKERESÉS (geokódolás)
    ===================================================================== */
-async function hereJson(url) {
+// "46.60000, 25.07000" alakú szöveg → koordináta. A térképen elhúzott A/B pont így kerül a mezőbe.
+function parseCoord(q) {
+  const m = q.trim().match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+  return m ? { lat: +m[1], lng: +m[2] } : null;
+}
+const coordText = p => `${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}`;
+
+async function getJson(url, what) {
   const res = await fetch(url);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(`HERE hiba (${res.status}): ${data.title || data.error_description || data.cause || 'ismeretlen'}`);
+  if (!res.ok) throw new Error(`${what} hiba (${res.status}): ${data.title || data.message || data.error_description || data.cause || 'ismeretlen'}`);
   return data;
 }
 
-// Szöveges cím → koordináta
+// Ha van HERE kulcs, a HERE-t használjuk, különben az ingyenes Nominatim-ot
 async function geocode(q, key) {
-  const d = await hereJson(`https://geocode.search.hereapi.com/v1/geocode?q=${encodeURIComponent(q)}&limit=1&apiKey=${encodeURIComponent(key)}`);
-  if (!d.items?.length) throw new Error(`Nem található hely: ${q}`);
-  return d.items[0].position; // { lat, lng }
+  const c = parseCoord(q); if (c) return c;
+  if (key) {
+    const d = await getJson(`https://geocode.search.hereapi.com/v1/geocode?q=${encodeURIComponent(q)}&limit=1&apiKey=${encodeURIComponent(key)}`, 'HERE címkeresés');
+    if (!d.items?.length) throw new Error(`Nem található hely: ${q}`);
+    return d.items[0].position;                  // { lat, lng }
+  }
+  const d = await getJson(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`, 'Címkeresés');
+  if (!d.length) throw new Error(`Nem található hely: ${q}`);
+  return { lat: +d[0].lat, lng: +d[0].lon };     // a Nominatim szövegként adja a számokat → + jellel számmá
 }
 
-async function hereRoutes(from, to, truck, dep, key) {
-  const [o, d] = await Promise.all([geocode(from, key), geocode(to, key)]);
+/* =====================================================================
+   4) ÚTVONALTERVEZŐK
+   pts = [indulás, ...köztes pontok, cél], mindegyik { lat, lng }
+   ===================================================================== */
+
+// 4a) HERE – kamion, útdíjjal és korlátozásokkal
+async function hereRoutes(pts, truck, dep, key, avoidFerry) {
+  const o = pts[0], d = pts[pts.length - 1], vias = pts.slice(1, -1);
   const p = new URLSearchParams({
     transportMode: 'truck', origin: `${o.lat},${o.lng}`, destination: `${d.lat},${d.lng}`,
-    return: 'polyline,summary,tolls', alternatives: '2', currency: 'RON',
+    return: 'polyline,summary,tolls', currency: 'RON',
     departureTime: dep.toISOString().slice(0, 19) + 'Z', apiKey: key,
     // A kamion méretei: HERE kg-ot és cm-t vár
     'vehicle[grossWeight]': Math.round(truck.weight * 1000),
@@ -236,15 +264,24 @@ async function hereRoutes(from, to, truck, dep, key) {
     'vehicle[length]': Math.round(truck.length * 100),
     'vehicle[axleCount]': truck.axles
   });
-  const data = await hereJson(`https://router.hereapi.com/v8/routes?${p}`);
+  if (!vias.length) p.set('alternatives', '2');  // köztes pontokkal csak egy útvonalat kérünk
+  vias.forEach(v => p.append('via', `${v.lat},${v.lng}`));
+  if (avoidFerry) p.set('avoid[features]', 'ferry');
+
+  const data = await getJson(`https://router.hereapi.com/v8/routes?${p}`, 'HERE útvonal');
   if (!data.routes?.length) throw new Error('A HERE nem talált útvonalat ezzel a kamionnal.');
 
   return data.routes.map((rt, i) => {
-    const out = { name: `Útvonal ${i + 1}`, km: 0, sec: 0, pts: [], tolls: [], restr: [] };
+    const out = { name: `Útvonal ${i + 1}`, km: 0, sec: 0, pts: [], tolls: [], restr: [], ferries: [] };
     for (const s of rt.sections) {
+      const sp = decodeFlexPolyline(s.polyline);
       out.km += s.summary.length / 1000;
       out.sec += s.summary.duration;
-      out.pts.push(...decodeFlexPolyline(s.polyline));
+      out.pts.push(...sp);
+      // A komp külön szakaszként (section) jön, transport.mode = 'ferry'
+      const m = s.transport?.mode;
+      if (m === 'ferry' || m === 'carShuttleTrain')
+        out.ferries.push({ name: s.transport.name || (m === 'ferry' ? 'Komp' : 'Autóvonat'), km: s.summary.length / 1000, pts: sp });
       for (const t of s.tolls || []) {
         const fare = t.fares?.[0]; if (!fare) continue;          // több fizetési mód is lehet → az elsőt vesszük
         const pr = fare.convertedPrice || fare.price;
@@ -258,50 +295,49 @@ async function hereRoutes(from, to, truck, dep, key) {
   });
 }
 
-/* =====================================================================
-   3b) INGYENES MÓD – OpenStreetMap (Nominatim + OSRM), csak autó
-   Nem kell kulcs, de ezek bemutató szerverek: ne küldj sok kérést egymás után.
-   ===================================================================== */
-async function getJson(url, what) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`${what} hiba (${res.status})`);
-  return res.json();
-}
-
-async function osmGeocode(q) {
-  const d = await getJson(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`, 'Címkeresés');
-  if (!d.length) throw new Error(`Nem található hely: ${q}`);
-  return { lat: +d[0].lat, lng: +d[0].lon };   // a Nominatim szövegként adja a számokat → + jellel számmá alakítjuk
-}
-
-async function freeRoutes(from, to) {
-  const o = await osmGeocode(from);
-  const d = await osmGeocode(to);              // egymás után, mert a Nominatim max. 1 kérést kér másodpercenként
+// 4b) OSRM – ingyenes, kulcs nélkül, csak személyautó
+async function freeRoutes(pts, avoidFerry) {
   // FIGYELEM: az OSRM sorrendje hosszúság,szélesség (lng,lat) – fordítva, mint máshol!
-  const url = `https://router.project-osrm.org/route/v1/driving/${o.lng},${o.lat};${d.lng},${d.lat}` +
-              `?overview=simplified&geometries=geojson&alternatives=3&steps=true`;
+  const coords = pts.map(p => `${p.lng},${p.lat}`).join(';');
+  let url = `https://router.project-osrm.org/route/v1/driving/${coords}` +
+            `?overview=simplified&geometries=geojson&steps=true&alternatives=${pts.length === 2 ? 3 : 'false'}`;
+  if (avoidFerry) url += '&exclude=ferry';
   const data = await getJson(url, 'Útvonaltervezés');
   if (data.code !== 'Ok' || !data.routes?.length) throw new Error('Az OSRM nem talált útvonalat.');
-  return data.routes.map((r, i) => ({
-    name: r.legs.map(l => l.summary).filter(Boolean).join(', ') || `Útvonal ${i + 1}`, // fő utak nevei
-    km: r.distance / 1000,
-    sec: r.duration,
-    pts: r.geometry.coordinates.map(([lng, lat]) => [lat, lng]),                       // visszafordítjuk [lat,lng]-re
-    tolls: [], tollNote: 'Ez a mód nem számol útdíjat (matrica, HU-GO stb.)',
-    restr: [{ ok: null, text: 'Ez a mód nem ismeri a korlátozásokat' }]
-  }));
+
+  return data.routes.map((r, i) => {
+    // Kompok keresése: az OSRM minden lépésnél megadja a közlekedés módját (mode: 'driving' vagy 'ferry')
+    const ferries = []; let prevFerry = false;
+    for (const leg of r.legs) for (const st of leg.steps) {
+      const isFerry = st.mode === 'ferry';
+      if (isFerry) {
+        const sp = st.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
+        if (prevFerry) { const f = ferries[ferries.length - 1]; f.km += st.distance / 1000; f.pts.push(...sp); } // összefüggő komp-lépések = 1 átkelés
+        else ferries.push({ name: st.name || 'Komp', km: st.distance / 1000, pts: sp });
+      }
+      prevFerry = isFerry;
+    }
+    return {
+      name: r.legs.map(l => l.summary).filter(Boolean).join(' → ') || `Útvonal ${i + 1}`, // fő utak nevei
+      km: r.distance / 1000, sec: r.duration,
+      pts: r.geometry.coordinates.map(([lng, lat]) => [lat, lng]),                        // visszafordítjuk [lat,lng]-re
+      ferries, tolls: [], tollNote: 'Ez a mód nem számol útdíjat (matrica, HU-GO stb.)',
+      restr: [{ ok: null, text: 'Ez a mód nem ismeri a korlátozásokat' }]
+    };
+  });
 }
 
 /* =====================================================================
-   4) KÖLTSÉGSZÁMÍTÁS + RANGSOR
+   5) KÖLTSÉGSZÁMÍTÁS + RANGSOR
    ===================================================================== */
 function addCosts(routes, c) {
   routes.forEach(r => {
     r.fuelL = r.km * c.cons / 100;
     r.fuelCost = r.fuelL * c.price;
     r.tollCost = r.tolls.filter(t => !t.cur || t.cur === 'RON').reduce((s, t) => s + t.value, 0);
+    r.ferryCost = r.ferries.length * c.ferry;   // az API-k nem adják meg a komp árát → átkelésenként a te áraddal számolunk
     r.wageCost = r.sec / 3600 * c.wage;
-    r.total = r.fuelCost + r.tollCost + r.wageCost;
+    r.total = r.fuelCost + r.tollCost + r.ferryCost + r.wageCost;
     r.passable = r.restr.every(x => x.ok !== false); // ok: null = csak információ, nem tiltás
   });
   // Rendezés: előbb a járható útvonalak, azon belül a legolcsóbb elöl
@@ -309,10 +345,14 @@ function addCosts(routes, c) {
 }
 
 /* =====================================================================
-   5) TÉRKÉP ÉS MEGJELENÍTÉS
+   6) TÉRKÉP, HÚZHATÓ PONTOK, MEGJELENÍTÉS
    ===================================================================== */
 const COLORS = ['#e4572e', '#2e86ab', '#7a9e3b'];
-let map = null, lines = [];
+const FERRY_COLOR = '#1565c0';
+let map = null, lines = [], extras = [], markers = [];
+let wp = null;          // az aktuális pontok: [A, ...köztes, B] – ezeket húzod a térképen
+let shown = [];         // a legutóbb kirajzolt útvonalak
+let busy = false;
 if (window.L) {
   map = L.map('map').setView([46.9, 22.3], 7);
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, attribution: '© OpenStreetMap' }).addTo(map);
@@ -349,18 +389,62 @@ function highlight(i) {
     if (j === i) p.parentNode.insertBefore(p, p.parentNode.querySelector('circle')); // előre hozzuk
   });
   lines.forEach((l, j) => l.setStyle({ weight: j === i ? 7 : 4, opacity: j === i ? 1 : 0.45 }));
-  if (lines[i]) { lines[i].bringToFront(); map.fitBounds(lines[i].getBounds(), { padding: [20, 20] }); }
+  if (lines[i]) {
+    lines[i].bringToFront();
+    extras.forEach(e => e.bringToFront());       // a kompok és a "fogó" vonalak maradjanak felül
+    map.fitBounds(lines[i].getBounds(), { padding: [30, 30] });
+  }
   document.querySelectorAll('.route').forEach((el, j) => el.classList.toggle('active', j === i));
 }
 
+/* Új köztes pont beszúrása oda, ahol az útvonalra kattintottál.
+   A sorrendet úgy találjuk ki, hogy megnézzük: az útvonal hányadik pontjához van a legközelebb
+   az új pont, illetve a már meglévő köztes pontok. */
+function addVia(latlng, route) {
+  const idxOf = p => {
+    let best = 0, bd = Infinity;
+    route.pts.forEach((q, i) => { const d = (q[0] - p.lat) ** 2 + (q[1] - p.lng) ** 2; if (d < bd) { bd = d; best = i; } });
+    return best;
+  };
+  const k = idxOf(latlng);
+  let pos = 1;
+  while (pos < wp.length - 1 && idxOf(wp[pos]) < k) pos++;
+  wp.splice(pos, 0, { lat: latlng.lat, lng: latlng.lng });
+  calculate(false);
+}
+
+// A/B és a köztes pontok kirajzolása húzható jelölőként
+function drawMarkers() {
+  markers.forEach(m => m.remove()); markers = [];
+  if (!map || !wp) return;
+  wp.forEach((p, i) => {
+    const kind = i === 0 ? 'start' : i === wp.length - 1 ? 'end' : 'via';
+    const size = kind === 'via' ? 20 : 30;
+    const m = L.marker([p.lat, p.lng], {
+      draggable: true,
+      icon: L.divIcon({ className: `pin ${kind}`, html: kind === 'start' ? 'A' : kind === 'end' ? 'B' : '', iconSize: [size, size] })
+    }).addTo(map);
+    m.on('dragend', () => {
+      const ll = m.getLatLng(); wp[i] = { lat: ll.lat, lng: ll.lng };
+      if (kind === 'start') $('from').value = coordText(wp[i]);
+      if (kind === 'end') $('to').value = coordText(wp[i]);
+      calculate(false);
+    });
+    if (kind === 'via') m.on('click', () => { wp.splice(i, 1); calculate(false); }); // köztes pontra kattintás = törlés
+    markers.push(m);
+  });
+}
+
 function render(routes) {
-  lines.forEach(l => l.remove()); lines = [];
+  lines.forEach(l => l.remove()); extras.forEach(e => e.remove()); lines = []; extras = [];
+  shown = routes;
   const best = routes[0], fastest = Math.min(...routes.map(r => r.sec));
   $('results').innerHTML = routes.map((r, i) => {
     const color = COLORS[i % COLORS.length];
     const badges = [
       i === 0 && r.passable ? '<span class="badge">Legjobb</span>' : '',
       r.sec === fastest ? '<span class="badge fast">Leggyorsabb</span>' : '',
+      r.ferries.length ? '<span class="badge ferry">Komppal</span>' : '',
       !r.passable ? '<span class="badge bad">Nem járható ezzel a kamionnal</span>' : ''
     ].join('');
     const diff = i > 0 ? `<span class="diff">+${fmt(r.total - best.total)} lej a legjobbhoz képest</span>` : '';
@@ -372,8 +456,10 @@ function render(routes) {
         <div><small>Menetidő</small><b>${fmtTime(r.sec)}</b></div>
         <div><small>Üzemanyag</small><b>${fmt(r.fuelL)} L · ${fmt(r.fuelCost)} lej</b></div>
         <div><small>Útdíj</small><b>${fmt(r.tollCost)} lej</b></div>
+        ${r.ferries.length ? `<div><small>Komp</small><b>${r.ferries.length} átkelés · ${fmt(r.ferryCost)} lej</b></div>` : ''}
         ${r.wageCost ? `<div><small>Sofőr</small><b>${fmt(r.wageCost)} lej</b></div>` : ''}
       </div>
+      ${r.ferries.length ? `<small>Kompok:</small><ul>${r.ferries.map(f => `<li>${esc(f.name)} – ${fmt(f.km, 1)} km vízen</li>`).join('')}</ul>` : ''}
       <small>Útdíjak:</small>
       <ul>${r.tollNote ? `<li>${esc(r.tollNote)}</li>` : r.tolls.length ? r.tolls.map(t => `<li>${esc(t.name)}: ${fmt(t.value)} ${esc(t.cur || 'lej')}</li>`).join('') : '<li>nincs</li>'}</ul>
       <small>Korlátozások:</small>
@@ -385,16 +471,23 @@ function render(routes) {
   if (map) {
     routes.forEach((r, i) => {
       const l = L.polyline(r.pts, { color: COLORS[i % COLORS.length], weight: 4, dashArray: r.passable ? null : '8 8' }).addTo(map);
-      l.on('click', () => highlight(i));
+      l.on('click', e => { highlight(i); if (wp) addVia(e.latlng, r); });
       lines.push(l);
+      // Széles, szinte átlátszó "fogó" vonal, hogy telefonon is könnyű legyen eltalálni az útvonalat
+      const hit = L.polyline(r.pts, { color: '#000', weight: 22, opacity: 0.01 }).addTo(map);
+      hit.on('click', e => { highlight(i); if (wp) addVia(e.latlng, r); });
+      extras.push(hit);
+      // Komp-szakaszok kék szaggatott vonallal
+      r.ferries.forEach(f => extras.push(L.polyline(f.pts, { color: FERRY_COLOR, weight: 7, dashArray: '2 10', lineCap: 'round', interactive: false }).addTo(map)));
     });
     highlight(0);
   } else { drawSvg(routes); highlight(0); }
+  drawMarkers();
   document.querySelectorAll('.route').forEach(el => el.addEventListener('click', () => highlight(+el.dataset.i)));
 }
 
 /* =====================================================================
-   6) ŰRLAP KEZELÉS
+   7) ŰRLAP KEZELÉS
    ===================================================================== */
 const mode = () => document.querySelector('input[name=mode]:checked').value;
 function syncMode() {
@@ -407,38 +500,55 @@ document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('c
   if (mode() !== 'free' && c.value === '7') c.value = '30';
   syncMode();
 }));
+// A komp kapcsoló azonnal újraszámol, ha már van útvonal
+$('avoidFerry').addEventListener('change', () => { if (wp && mode() !== 'demo') calculate(false); });
 
 // Alapértelmezett indulás: most (helyi idő), és a kulcs megjegyzése a böngészőben
 const now = new Date(); now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
 $('dep').value = now.toISOString().slice(0, 16);
 try { $('apikey').value = localStorage.getItem('hereKey') || ''; } catch (e) {}
 
-$('form').addEventListener('submit', async e => {
-  e.preventDefault();
+/* A fő számolás.
+   fresh = true  → a beírt címeket újra megkeressük, a köztes pontok törlődnek (gombnyomás)
+   fresh = false → a meglévő pontokkal számolunk (húzás, kattintás után) */
+async function calculate(fresh) {
+  if (busy) return;
   const num = id => parseFloat($(id).value) || 0;
   const truck = { weight: num('weight'), height: num('height'), width: num('width'), length: num('length'), axles: Math.round(num('axles')) };
-  const costs = { cons: num('cons'), price: num('price'), wage: num('wage') };
+  const costs = { cons: num('cons'), price: num('price'), wage: num('wage'), ferry: num('ferryPrice') };
   const dep = $('dep').value ? new Date($('dep').value) : new Date();
-  const st = $('status'); st.className = ''; st.textContent = 'Számolás…'; $('go').disabled = true;
+  const avoid = $('avoidFerry').checked;
+  const st = $('status'); st.className = ''; st.textContent = 'Számolás…'; $('go').disabled = true; busy = true;
   try {
     let routes;
-    if (mode() === 'demo') routes = demoRoutes(truck, dep);
-    else if (mode() === 'free') routes = await freeRoutes($('from').value, $('to').value);
+    if (mode() === 'demo') { wp = null; routes = demoRoutes(truck, dep); }
     else {
-      const key = $('apikey').value.trim();
-      if (!key) throw new Error('Add meg a HERE API kulcsot, vagy válts demó módra.');
-      try { localStorage.setItem('hereKey', key); } catch (e) {}
-      routes = await hereRoutes($('from').value, $('to').value, truck, dep, key);
+      const key = mode() === 'here' ? $('apikey').value.trim() : null;
+      if (mode() === 'here') {
+        if (!key) throw new Error('Add meg a HERE API kulcsot, vagy válts Autó (ingyenes) módra.');
+        try { localStorage.setItem('hereKey', key); } catch (e) {}
+      }
+      if (fresh || !wp) {
+        const o = await geocode($('from').value, key);
+        const d = await geocode($('to').value, key);   // egymás után: a Nominatim max. 1 kérést kér másodpercenként
+        wp = [o, d];
+      }
+      routes = mode() === 'here' ? await hereRoutes(wp, truck, dep, key, avoid) : await freeRoutes(wp, avoid);
     }
     render(addCosts(routes, costs));
-    st.textContent = `${routes.length} útvonal összehasonlítva. Kattints egy kártyára, hogy kiemeld a térképen.`;
+    st.textContent = mode() === 'demo'
+      ? `${routes.length} útvonal összehasonlítva. Demó módban az útvonal nem húzható.`
+      : `${routes.length} útvonal. Módosítás: kattints/érintsd meg az útvonalat → új pont kerül rá, azt húzd el. ` +
+        `Az A és B pont is húzható. Köztes pontra kattintva törlöd. (${wp.length - 2} köztes pont)`;
   } catch (err) {
     st.className = 'err'; st.textContent = err.message;
-  } finally { $('go').disabled = false; }
-});
+  } finally { $('go').disabled = false; busy = false; }
+}
+
+$('form').addEventListener('submit', e => { e.preventDefault(); calculate(true); });
 
 syncMode();
-$('form').requestSubmit(); // induláskor rögtön lefut a demó
+calculate(true); // induláskor rögtön lefut a demó
 }
 </script>
 </body>
