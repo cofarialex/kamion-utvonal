@@ -307,7 +307,7 @@ async function freeRoutes(pts, avoidFerry) {
   // FIGYELEM: az OSRM sorrendje hosszúság,szélesség (lng,lat) – fordítva, mint máshol!
   const coords = pts.map(p => `${p.lng},${p.lat}`).join(';');
   let url = `https://router.project-osrm.org/route/v1/driving/${coords}` +
-            `?overview=simplified&geometries=geojson&steps=true&alternatives=${pts.length === 2 ? 3 : 'false'}`;
+            `?overview=full&geometries=geojson&steps=true&alternatives=${pts.length === 2 ? 3 : 'false'}`;
   if (avoidFerry) url += '&exclude=ferry';
   const data = await getJson(url, 'Útvonaltervezés');
   if (data.code !== 'Ok' || !data.routes?.length) throw new Error('Az OSRM nem talált útvonalat.');
